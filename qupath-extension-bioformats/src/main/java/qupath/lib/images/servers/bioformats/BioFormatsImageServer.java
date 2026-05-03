@@ -67,11 +67,14 @@ import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjectReader;
 import qupath.lib.objects.PathObjects;
 import qupath.lib.regions.ImagePlane;
+import qupath.lib.regions.RegionRequest;
 import qupath.lib.roi.ROIs;
 import qupath.lib.roi.RoiTools;
 import qupath.lib.roi.interfaces.ROI;
 
 import javax.imageio.ImageIO;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.awt.image.ColorModel;
 import java.io.File;
@@ -944,6 +947,41 @@ public class BioFormatsImageServer extends AbstractTileableImageServer implement
 			return readerPool.openImage(tileRequest, series, nChannels(), isRGB(), colorModel);
 		} catch (InterruptedException e) {
 			throw new IOException(e);
+		} catch (IOException e) {
+			// For sparse tiles (e.g. 10x Xenium), offset=0 causes Bio-Formats to read the file header
+			// and fail decompression. Fall back to the next coarser pyramid level, upscaled with
+			// bicubic interpolation, so callers still receive a tile rather than an exception.
+			Throwable cause = e.getCause() != null ? e.getCause() : e;
+			String msg = cause.getMessage();
+			if (msg != null && msg.contains("incorrect header check")) {
+				int currentLevel = tileRequest.getLevel();
+				int nextLevel = currentLevel + 1;
+				if (nextLevel < nResolutions()) {
+					double lowerDownsample = getDownsampleForResolution(nextLevel);
+					RegionRequest lowerRequest = tileRequest.getRegionRequest().updateDownsample(lowerDownsample);
+					logger.warn("Sparse tile at {} (level {}) - falling back to level {} (downsample {}); " +
+							"result will be bicubic-interpolated from lower resolution",
+							tileRequest.getRegionRequest(), currentLevel, nextLevel, lowerDownsample);
+					try {
+						BufferedImage lowerRes = readRegion(lowerRequest);
+						if (lowerRes != null) {
+							int tw = tileRequest.getTileWidth();
+							int th = tileRequest.getTileHeight();
+							BufferedImage upscaled = new BufferedImage(tw, th, lowerRes.getType());
+							Graphics2D g2d = upscaled.createGraphics();
+							g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+									RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+							g2d.drawImage(lowerRes, 0, 0, tw, th, null);
+							g2d.dispose();
+							return upscaled;
+						}
+					} catch (Exception fallbackEx) {
+						logger.warn("Fallback from level {} also failed for {}: {}",
+								nextLevel, tileRequest.getRegionRequest(), fallbackEx.getMessage());
+					}
+				}
+			}
+			throw e;
 		}
 	}
 	
